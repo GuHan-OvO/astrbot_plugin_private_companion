@@ -1,5 +1,6 @@
 """A watch lands in her own day, and a missing profile never breaks the watch."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 import unittest
@@ -23,12 +24,43 @@ def _task_context():
 
 
 class FakeLedger:
+    """够用的台账壳，只实现落账那条路用到的三个方法。
+
+    真实台账的契约照抄了两点：``activity()`` 找不到抛 ``KeyError``，
+    ``transition_activity`` 会推进 revision。少了这两点，「先 ACTIVE 再完成」
+    那条改动在测试里就测不出来。
+    """
+
     def __init__(self):
         self.added = []
+        self.transitions = []
+
+    def activity(self, activity_id, *, owner):
+        for item in self.added:
+            if item.activity_id == activity_id:
+                return item
+        raise KeyError(activity_id)
 
     def add_activity(self, activity):
         self.added.append(activity)
         return activity
+
+    def transition_activity(self, activity_id, *, owner, expected_revision, state,
+                            operation_id, checkpoint=None, observed_at=None):
+        current = self.activity(activity_id, owner=owner)
+        if current.revision != expected_revision:
+            raise AssertionError("activity revision conflict")
+        updated = replace(current, state=state, revision=current.revision + 1,
+                          updated_at=observed_at,
+                          checkpoint=current.checkpoint if checkpoint is None else checkpoint)
+        self.added[self.added.index(current)] = updated
+        self.transitions.append(operation_id)
+        return updated
+
+
+def _application(ledger):
+    """活动落账只需要台账与一个唤醒钩子；后者是真实 application 的契约。"""
+    return NS(role_life=ledger, notify=lambda: None)
 
 
 class BiliRoleActivityTests(unittest.TestCase):
@@ -47,7 +79,7 @@ class BiliRoleActivityTests(unittest.TestCase):
 
     def test_watch_becomes_a_completed_role_activity(self):
         ledger = FakeLedger()
-        runtime = self.runtime(application=NS(role_life=ledger))
+        runtime = self.runtime(application=_application(ledger))
         activity = runtime.record_role_activity(
             _task_context(), activity_id="bili-watch:2026-12-08:BV1xx411c7mD",
             title="看了 B 站视频《标题》", summary="这条视频讲了三个步骤。", watched_at=NOW)
@@ -59,6 +91,9 @@ class BiliRoleActivityTests(unittest.TestCase):
         self.assertEqual(stored.description, "看了 B 站视频《标题》")
         self.assertEqual(stored.checkpoint, "这条视频讲了三个步骤。")
         self.assertEqual(stored.state.value, "completed")
+        # 两跳：先落一条 active，再推进成 completed——收据就是这一步写出来的
+        self.assertEqual(stored.revision, 2)
+        self.assertEqual(ledger.transitions, ["bili-watch:2026-12-08:BV1xx411c7mD:completed"])
 
     def test_no_profile_loaded_returns_none_instead_of_raising(self):
         runtime = self.runtime(application=None)
@@ -68,7 +103,7 @@ class BiliRoleActivityTests(unittest.TestCase):
 
     def test_missing_task_context_returns_none(self):
         ledger = FakeLedger()
-        runtime = self.runtime(application=NS(role_life=ledger))
+        runtime = self.runtime(application=_application(ledger))
         self.assertIsNone(runtime.record_role_activity(
             None, activity_id="bili-watch:2026-12-08:BV1xx411c7mD",
             title="标题", summary="摘要", watched_at=NOW))
@@ -76,7 +111,7 @@ class BiliRoleActivityTests(unittest.TestCase):
 
     def test_long_text_is_bounded_to_the_ledger_limit(self):
         ledger = FakeLedger()
-        runtime = self.runtime(application=NS(role_life=ledger))
+        runtime = self.runtime(application=_application(ledger))
         runtime.record_role_activity(
             _task_context(), activity_id="bili-watch:2026-12-08:BV1xx411c7mD",
             title="标" * 40000, summary="摘" * 40000, watched_at=NOW)
@@ -86,8 +121,8 @@ class BiliRoleActivityTests(unittest.TestCase):
 
     def test_application_prefers_the_live_session_over_the_last_one(self):
         live, stale = FakeLedger(), FakeLedger()
-        runtime = self.runtime(application=NS(role_life=live))
-        runtime.controller.last_session = NS(application=NS(role_life=stale))
+        runtime = self.runtime(application=_application(live))
+        runtime.controller.last_session = NS(application=_application(stale))
         runtime.record_role_activity(
             _task_context(), activity_id="bili-watch:2026-12-08:BV1xx411c7mD",
             title="标题", summary="摘要", watched_at=NOW)

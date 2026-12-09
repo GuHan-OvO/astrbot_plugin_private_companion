@@ -184,13 +184,18 @@ class BiliRuntime(NativeService):
 
     def record_role_activity(self, task_context, *, activity_id: str, title: str,
                              summary: str, watched_at, request_id: str = "") -> Any:
-        """File one watch as a completed role activity, so it lands in her day.
+        """File one watch as a real life operation of hers, so it lands in her day.
 
         Returns the ledger's activity, or ``None`` when the profile is not
         loaded — a watch still succeeds in that case, it just has no role to
         belong to. The activity id is derived from the video and the local day,
         so re-watching the same video on the same day replays instead of
         creating a second entry.
+
+        两跳而不是直接写一条 completed：先 ACTIVE 再推进到 COMPLETED。这不只是
+        状态机好看——``transition_activity`` 才会写 ``role_life_operations`` 那张
+        收据表，而 ``memory/activity_ingestion`` 只认收据。直接插一条 completed
+        的活动，她的记忆面就永远看不到「她昨天刷了什么」，只有日记素材看得到。
 
         The work kind is ``external``: that is what makes the existing contact
         planner able to project this completion into a conversation candidate,
@@ -207,13 +212,30 @@ class BiliRuntime(NativeService):
             role_id=task_context.role_binding.role.subject_id,
             scope=task_context.scope,
             started_at=watched_at,
-            state=RoleActivityState.COMPLETED,
+            state=RoleActivityState.ACTIVE,
             description=title[:16384],
             work=RoleWorkSpec("external", task_context.key, (request_id or activity_id)[:256]),
             updated_at=watched_at,
             checkpoint=summary[:16384],
         )
-        return application.role_life.add_activity(activity)
+        try:
+            current = application.role_life.activity(activity_id, owner=activity.owner)
+        except KeyError:
+            application.role_life.add_activity(activity)
+            current = activity
+        if current.state is RoleActivityState.COMPLETED:
+            # 同一天重看同一条：收据已经在，重复推进会被状态机拒绝。
+            return current
+        if current.state not in (RoleActivityState.ACTIVE, RoleActivityState.PAUSED):
+            # 已取消的活动不再改写；看视频照常完成，只是这条不记进她的生活。
+            return current
+        updated = application.role_life.transition_activity(
+            activity_id, owner=activity.owner, expected_revision=current.revision,
+            state=RoleActivityState.COMPLETED,
+            operation_id=activity_id + ":completed",
+            checkpoint=summary[:16384], observed_at=watched_at)
+        application.notify()
+        return updated
 
     def accounts(self) -> Any:
         """B站账号与 V2 人物的绑定表，打开一次即可。"""

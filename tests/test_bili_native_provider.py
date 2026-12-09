@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 from astrbot_host.native_extensions.bili.runtime import BiliRuntime
+from tests.test_bili_role_activity import FakeLedger, _application
 from companion_v2.bili.provider import (
     PLUGIN_ID,
     PROVIDER_ID,
@@ -271,18 +272,13 @@ class BiliNativeProviderTests(unittest.IsolatedAsyncioTestCase):
         async def fake_analyze(info, joint):
             return "摘要"
 
-        added = []
-
-        class Ledger:
-            def add_activity(self, activity):
-                added.append(activity)
-                return activity
+        ledger = FakeLedger()
 
         with TemporaryDirectory() as temporary:
             runtime = BiliRuntime(
                 NS(), {"enabled": True},
                 Path(temporary),
-                NS(session=NS(application=NS(role_life=Ledger())), last_session=None))
+                NS(session=NS(application=_application(ledger)), last_session=None))
             runtime.record_watch_memory = AsyncMock(return_value=False)
             runtime._host = NS(_resolve_video_aid=fake_resolve, _get_video_info=fake_info,
                                _build_joint_context=fake_joint, _analyze_video_text=fake_analyze)
@@ -291,9 +287,9 @@ class BiliNativeProviderTests(unittest.IsolatedAsyncioTestCase):
                                arguments={"video": "BV1xx411c7mD", "source": "proactive"})
             request["context"] = _full_context()
             result = await provider.execute(request, before_dispatch=lambda: True)
-        self.assertEqual(len(added), 1)
-        self.assertEqual(added[0].description, "看了 B 站视频《标题》")
-        self.assertEqual(added[0].checkpoint, "摘要")
+        self.assertEqual(len(ledger.added), 1)
+        self.assertEqual(ledger.added[0].description, "看了 B 站视频《标题》")
+        self.assertEqual(ledger.added[0].checkpoint, "摘要")
         self.assertTrue(result["result"]["role_activity"].startswith("bili-watch:"))
 
     async def test_watch_still_succeeds_without_a_role_profile(self):
