@@ -40,7 +40,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                 self._authorize()
                 registry = getattr(self.controller, "native_extensions", None)
                 extensions = {}
-                for name in ("reality", "together", "game", "live"):
+                for name in ("reality", "together", "game", "live", "bili"):
                     service = registry.service(name) if registry is not None else None
                     if service is not None:
                         extensions[name] = self._snapshot(registry, name, service)
@@ -62,7 +62,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                 return values
             data = json.loads(raw, object_pairs_hook=unique)
             if (type(data) is not dict or set(data) != {"extension_id", "updates", "revision"}
-                    or data["extension_id"] not in {"reality", "together", "game", "live"}
+                    or data["extension_id"] not in {"reality", "together", "game", "live", "bili"}
                     or type(data["updates"]) is not dict or type(data["revision"]) is not str):
                 raise ValueError("invalid native settings command")
             async with self.controller._control_lock:

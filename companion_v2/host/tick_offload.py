@@ -921,6 +921,44 @@ async def _advance_life_routine_batch_async(
             _apply_life_routine_launches(routine, to_launch, handled_dreams)
 
 
+def _bili_watch_service(routine):
+    """日程里的刷视频项要执行时，从宿主注册表取 B 站能力；没有就作罢。
+
+    必须沿 ``ports`` 链找：生产装配里 ``native_tool_port`` 是
+    ``CompositeAstrBotToolPort``，它没有 ``service``——直接取会恒得到 None，
+    于是日程排了「刷会儿视频」却什么都不发生，也不报错。
+    """
+    from .native_lookup import active_native_service
+
+    return active_native_service(routine.app, "bili")
+
+
+async def _run_bili_watch(routine: RoleLifeRuntime, window) -> None:
+    """日程排到「刷会儿视频」时，让她自己挑一条看。
+
+    该不该刷已由日程决定（时段、睡眠、正事冲突都在规划阶段处理掉了），这里只
+    负责执行。能力没装、关了、或找不到没看过的视频都安静收场——这不是错误。
+    """
+    service = _bili_watch_service(routine)
+    if service is None:
+        return
+    # 日程只说明这个时段是空的，不等于她此刻想刷。先问一句，答否就跳过。
+    if not await service.wants_to_watch_now():
+        return
+    try:
+        picked = await service.pick_next_video()
+    except (LookupError, OSError):
+        return
+    bvid = str(picked.get("bvid") or "")
+    if not bvid:
+        return
+    try:
+        await service.watch_video(bvid, source="proactive", task_context=routine.context,
+                                  bucket=str(picked.get("_bucket") or ""))
+    except (LookupError, OSError):
+        return
+
+
 def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: bool, to_launch: list) -> None:
     if routine._next_calendar_work is not None and now < routine._next_calendar_work:
         return
@@ -964,6 +1002,18 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
     else:
         current = [item for item in current if life_routine_for(item) is not None]
     if writing_active or routine.app.role_state.body_clock.active(context, "reading"):
+        return
+    # 刷视频是自己找乐子，不占阅读的待读队列，所以放在 reading 的 pending 检查之前。
+    # 正在写作或正在阅读时不抢——那两个时段她有别的事。
+    for item in current:
+        if life_routine_for(item) != "bili_watch":
+            continue
+        key = "bili_watch:" + item["id"] + ":" + str(item["sequence"])
+        if routine.results.get(key) is not None:
+            continue
+        if datetime.fromisoformat(item["end"]) - now < timedelta(seconds=30):
+            continue
+        to_launch.append((key, lambda r=routine, it=item: _run_bili_watch(r, it), 180))
         return
     if writer is not None:
         for item in current:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import base64
 import inspect
 import time
@@ -334,6 +335,38 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
     if getter("provider_request") is not None:
         return True
     return _has_populated_event_result(event)
+
+
+# B 站视频链接：BV 号或 av 号，允许省略协议与 www/m 前缀。
+_BILI_VIDEO_LINK = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av\d+)",
+    re.IGNORECASE)
+
+
+def _active_bili_service(plugin):
+    """从 running application 里找 bili 原生服务；拿不到就 None。
+
+    找法收在 ``companion_v2/host/native_lookup.py``——可选 tool port 会包一层
+    ``CompositeAstrBotToolPort``，真正的 registry 藏在 ``ports`` 链里，tick 那边
+    要用同一套，不然两边会漂移。
+    """
+    from companion_v2.host.native_lookup import active_native_service
+
+    try:
+        session = plugin.staging.session
+        application = getattr(session, "application", None)
+    except Exception:
+        return None
+    if application is None or getattr(application, "state", None) != "running":
+        return None
+    return active_native_service(application, "bili")
+
+
+async def _watch_shared_bili(service, bvid):
+    try:
+        await service.watch_shared_link(bvid)
+    except Exception as error:  # noqa: BLE001 - 后台任务失败只记日志
+        logger.warning("[CompanionV2] 看分享链接失败 error_type=%s", type(error).__name__)
 
 
 @register(
@@ -1818,6 +1851,39 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def receive_companion_dsh_command(self, event: AstrMessageEvent):
         from .astrbot_host.dsh.commands import handle_command
         await handle_command(self, event)
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=-100000)
+    async def observe_shared_bili_link(self, event: AstrMessageEvent):
+        """旁听私聊里的 B 站链接，让她看一眼。
+
+        **不 stop_event、不改回复**——这条只写她自己的时间线，正常对话照旧。
+        开关关着、额度用完、或这条刚看过，就什么都不做。
+        """
+        text = getattr(event, "message_str", "") or ""
+        match = _BILI_VIDEO_LINK.search(text)
+        if match is None:
+            return
+        service = _active_bili_service(self)
+        if service is None:
+            return
+        bvid = match.group(1)
+        # 「查额度」与「开始看」之间隔着一次 await，两条连着发同一条链接会都通过检查、
+        # 各跑一遍模型。用一个进程内的在途集合补上这个窗口——它是同步的，
+        # 在同一个事件循环调度里不会被插队。
+        inflight = getattr(self, "_shared_inflight", None)
+        if inflight is None:
+            inflight = self._shared_inflight = set()
+        if bvid in inflight:
+            return
+        try:
+            allowed = service.shared_link_allowed(bvid)
+        except Exception:  # noqa: BLE001 - 旁听不许出错，出错就当没看见
+            return
+        if not allowed:
+            return
+        inflight.add(bvid)
+        task = asyncio.create_task(_watch_shared_bili(service, bvid))
+        task.add_done_callback(lambda _t, key=bvid: inflight.discard(key))
 
     def _core_reply_owner_token(self):
         # The token captures the running shared host session as well as this
