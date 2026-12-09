@@ -341,6 +341,14 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
 _BILI_VIDEO_LINK = re.compile(
     r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av\d+)",
     re.IGNORECASE)
+# 短链：b23.tv / bili2233.cn 后面只跟一串码，从链接本身看不出是哪个视频。
+_BILI_SHORT_LINK = re.compile(
+    r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+",
+    re.IGNORECASE)
+
+_SHARED_INFLIGHT_MAX = 8
+"""同时在途的分享链接上限。短链要先联网展开，没有这个上限，一串链接就能把
+一次旁听放大成一串外发请求。"""
 
 
 def _active_bili_service(plugin):
@@ -362,8 +370,21 @@ def _active_bili_service(plugin):
     return active_native_service(application, "bili")
 
 
-async def _watch_shared_bili(service, bvid):
+async def _watch_shared_bili(service, *, bvid: str = "", share_url: str = ""):
+    """看一眼这条链接：短链先展开，再问额度，最后才真的去看。
+
+    展开放在这里而不是旁听回调里，是因为它要联网：回调本身必须在事件循环里
+    立刻返回，否则一条私聊会卡住回复。
+    """
     try:
+        if not bvid:
+            from .companion_v2.bili.shortlink import expand_short_link
+
+            bvid = await expand_short_link(share_url)
+            if not bvid:
+                return
+        if not service.shared_link_allowed(bvid):
+            return
         await service.watch_shared_link(bvid)
     except Exception as error:  # noqa: BLE001 - 后台任务失败只记日志
         logger.warning("[CompanionV2] 看分享链接失败 error_type=%s", type(error).__name__)
@@ -1861,29 +1882,34 @@ class PrivateCompanionV2StagingPlugin(Star):
         """
         text = getattr(event, "message_str", "") or ""
         match = _BILI_VIDEO_LINK.search(text)
-        if match is None:
-            return
+        if match is not None:
+            bvid, share_url = match.group(1), ""
+            key = bvid
+        else:
+            short = _BILI_SHORT_LINK.search(text)
+            if short is None:
+                return
+            bvid = ""
+            share_url = short.group(0)
+            if not share_url.lower().startswith("http"):
+                share_url = "https://" + share_url
+            key = share_url.lower()
         service = _active_bili_service(self)
         if service is None:
             return
-        bvid = match.group(1)
-        # 「查额度」与「开始看」之间隔着一次 await，两条连着发同一条链接会都通过检查、
-        # 各跑一遍模型。用一个进程内的在途集合补上这个窗口——它是同步的，
-        # 在同一个事件循环调度里不会被插队。
+        # 同一条链接连着发两次时，「展开 → 查额度 → 开始看」之间隔着两次 await，
+        # 两次旁听会都通过检查、各跑一遍模型。用一个进程内的在途集合补上这个窗口
+        # ——它是同步的，在同一个事件循环调度里不会被插队。
+        # 短链在展开前还不知道 BV 号，所以去重键用原始链接文本。
         inflight = getattr(self, "_shared_inflight", None)
         if inflight is None:
             inflight = self._shared_inflight = set()
-        if bvid in inflight:
+        if key in inflight or len(inflight) >= _SHARED_INFLIGHT_MAX:
             return
-        try:
-            allowed = service.shared_link_allowed(bvid)
-        except Exception:  # noqa: BLE001 - 旁听不许出错，出错就当没看见
-            return
-        if not allowed:
-            return
-        inflight.add(bvid)
-        task = asyncio.create_task(_watch_shared_bili(service, bvid))
-        task.add_done_callback(lambda _t, key=bvid: inflight.discard(key))
+        inflight.add(key)
+        task = asyncio.create_task(
+            _watch_shared_bili(service, bvid=bvid, share_url=share_url))
+        task.add_done_callback(lambda _t, k=key: inflight.discard(k))
 
     def _core_reply_owner_token(self):
         # The token captures the running shared host session as well as this
